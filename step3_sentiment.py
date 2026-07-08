@@ -1,12 +1,18 @@
 """
-Step 3: Classify comment sentiment using OpenRouter + Gemini 3 Flash.
+Step 3: Classify comment sentiment via OpenRouter (model set in config.py).
 
 Reads data/comments.json, sends batches of comments to the LLM for
 positive/negative/neutral classification, and writes data/sentiment.json.
+
+Series history:
+  v1 (Mar–Jul 2026):  prompt v1, google/gemini-3-flash-preview
+                      → archived as data/sentiment_gemini3flash_v1.json
+  v2 (Jul 2026– ):    prompt v2, google/gemma-4-31b-it (Together, reasoning=medium)
 """
 
 import argparse
 import json
+import re
 import time
 import sys
 import threading
@@ -25,26 +31,44 @@ from config import (
     SENTIMENT_CONCURRENCY,
     SENTIMENT_MODEL,
     SENTIMENT_PATH,
+    SENTIMENT_PROVIDER,
+    SENTIMENT_REASONING,
 )
 
+# Prompt v2 (July 2026). v1 (see git history) ran with gemini-3-flash-preview;
+# v2 runs with gemma-4-31b-it + reasoning. Changes: attitude object includes the
+# AI industry (symmetrically), evaluative-stance-not-prediction rule, broader
+# agentive-language "entity" with an AI-as-actor test, mixed-comment tie-break,
+# and few-shot examples drawn from cross-model disagreement cases.
 SYSTEM_PROMPT = """\
 You are a sentiment classifier. For each comment from a New York Times article \
-about AI, classify the commenter's attitude toward AI / artificial intelligence \
-and how they frame AI.
+about AI, classify the commenter's attitude toward AI and how they frame AI.
+
+"AI" here means AI technology and systems AND the AI industry — the companies, \
+labs, and executives building and deploying it.
 
 Respond with a JSON object:
 {"results": [{"id": <commentID>, "sentiment": "positive"|"negative"|"neutral"|"irrelevant", "framing": "tool"|"entity"|"neither", "confidence": "high"|"medium"|"low"}]}
 
-Sentiment guide:
-- "positive": Enthusiasm, optimism, support, or excitement about AI, its capabilities, or potential benefits.
-- "negative": Fear, concern, criticism, opposition, or pessimism about AI, its risks, or societal impact.
-- "neutral": Discusses AI factually without a clear positive or negative stance, or asks genuine questions about AI.
-- "irrelevant": The comment is not about AI at all — it may be about the article's writing quality, off-topic political discussion, personal anecdotes unrelated to AI, etc.
+Sentiment guide — the commenter's EVALUATIVE stance toward AI (welcome vs. oppose), \
+not their prediction of what AI will achieve:
+- "positive": Welcomes, praises, or is enthusiastic about AI, its benefits, or the people and companies building it.
+- "negative": Fears, opposes, criticizes, or resents AI — including criticism of AI companies' AI-related conduct (hype, recklessness, data practices, deploying AI to cut jobs or squeeze customers).
+- "neutral": Discusses AI without a clear evaluative stance, asks genuine questions, or predicts AI outcomes without signaling approval or dread. A confident prediction that AI will be powerful is not "positive" unless the commenter welcomes it, and not "negative" unless they dread it.
+- "irrelevant": AI is not the target of the comment — off-topic politics, personal anecdotes, article style, or corporate criticism unrelated to AI conduct.
+Mixed comments: choose the dominant stance; if genuinely balanced, use "neutral".
 
-Framing guide:
-- "tool": The commenter treats AI as a tool or technology that humans use — e.g. "AI can help us," "we should regulate this technology," "it's just software."
-- "entity": The commenter treats AI as an autonomous agent or being — e.g. "AI wants," "AI will take over," "AI thinks," "AI is coming for our jobs," as if it has its own will or agency.
-- "neither": The framing doesn't clearly fit either category, or the comment is irrelevant to AI.
+Framing guide — how the comment linguistically casts AI:
+- "entity": AI appears as an actor — the subject of consequential action or mental states, e.g. "AI decides," "AI wants," "AI is coming for our jobs," "it learned to deceive," "AI will replace us." Agency metaphors count even if the commenter knows AI isn't sentient.
+- "tool": Humans are the actors and AI is the instrument or object, e.g. "I use ChatGPT to...," "doctors can catch tumors with AI," "we must regulate this technology," "it's just software." Plain descriptions of using a chatbot ("I ask it questions and it answers") are "tool".
+- "neither": The comment doesn't cast AI either way, or is irrelevant to AI.
+If both framings appear, choose the one carrying the comment's main point.
+
+Examples:
+- "Congratulations, you've discovered taxation." (on retraining funds for AI-displaced workers) → irrelevant / neither — targets the proposal's economics, not AI.
+- "Any rental company using AI to nickel-and-dime customers for every ding has lost my business." → negative / tool — AI-related corporate conduct.
+- "My reaction is always the same: just watch AI do those things within a few years, better than humans." (resigned) → negative / entity — dread, despite predicting capability.
+- "I ask ChatGPT questions after lectures and it explains things clearly." → positive / tool — welcomed, plain usage description.
 
 Classify the commenter's attitude toward AI itself, not their opinion of the article.\
 """
@@ -66,20 +90,68 @@ def save_checkpoint(completed: set, sentiment_map: dict):
     }))
 
 
-def classify_batch(comments: list[dict], headline: str) -> list[dict]:
-    """Send a batch of comments to Gemini 3 Flash via OpenRouter."""
+def extract_json(content: str) -> dict:
+    """Parse model output that may be wrapped in code fences or prose."""
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", content, re.DOTALL)
+    if fenced:
+        try:
+            return json.loads(fenced.group(1))
+        except json.JSONDecodeError:
+            pass
+    start, end = content.find("{"), content.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(content[start : end + 1])
+    raise json.JSONDecodeError("no JSON object found", content, 0)
+
+
+def build_user_prompt(batch: list[tuple[dict, str]]) -> str:
+    """Batch prompt with a section per article (batches may span articles)."""
+    lines = []
+    last_headline = None
+    for c, headline in batch:
+        if headline != last_headline:
+            if last_headline is not None:
+                lines.append("")
+            lines.append(f'Comments from NYT article: "{headline}"')
+            last_headline = headline
+        body = (c["commentBody"] or "")[:COMMENT_BODY_MAX_CHARS]
+        lines.append(f'Comment ID {c["commentID"]}: "{body}"')
+    lines.append("\nRespond with JSON only.")
+    return "\n".join(lines)
+
+
+class FatalAPIError(RuntimeError):
+    """Auth/credit failures that retrying cannot fix — abort the whole run."""
+
+
+def classify_batch(batch: list[tuple[dict, str]]) -> list[dict]:
+    """Send a batch of (comment, headline) pairs to the judge via OpenRouter."""
     if not OPENROUTER_API_KEY:
         raise RuntimeError(
             "OPENROUTER_API_KEY not set. Export it as an environment variable."
         )
 
-    # Build user prompt
-    lines = [f'Comments from NYT article: "{headline}"\n']
-    for c in comments:
-        body = (c["commentBody"] or "")[:COMMENT_BODY_MAX_CHARS]
-        lines.append(f'Comment ID {c["commentID"]}: "{body}"')
-
-    user_prompt = "\n".join(lines) + "\n\nRespond with JSON only."
+    payload = {
+        "model": SENTIMENT_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": build_user_prompt(batch)},
+        ],
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+        "max_tokens": 16000,
+    }
+    if SENTIMENT_REASONING != "off":
+        payload["reasoning"] = {"effort": SENTIMENT_REASONING}
+    if SENTIMENT_PROVIDER:
+        # Pin serving for run-to-run consistency; some providers (e.g. Parasail)
+        # return the answer inside `reasoning` with empty content.
+        payload["provider"] = {"order": SENTIMENT_PROVIDER.split(","),
+                               "allow_fallbacks": False}
 
     response = requests.post(
         "https://openrouter.ai/api/v1/chat/completions",
@@ -87,21 +159,20 @@ def classify_batch(comments: list[dict], headline: str) -> list[dict]:
             "Authorization": f"Bearer {OPENROUTER_API_KEY}",
             "Content-Type": "application/json",
         },
-        json={
-            "model": SENTIMENT_MODEL,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.0,
-            "response_format": {"type": "json_object"},
-        },
-        timeout=60,
+        json=payload,
+        timeout=180,
     )
+    if response.status_code in (401, 402, 403):
+        # Bad key, out of credits, or key spend limit reached
+        raise FatalAPIError(f"HTTP {response.status_code}: {response.text[:200]}")
     response.raise_for_status()
 
-    content = response.json()["choices"][0]["message"]["content"]
-    parsed = json.loads(content)
+    message = response.json()["choices"][0]["message"]
+    try:
+        parsed = extract_json(message.get("content") or "")
+    except json.JSONDecodeError:
+        # Some providers leak the answer into the reasoning channel
+        parsed = extract_json(message.get("reasoning") or "")
     if isinstance(parsed, list):
         return parsed
     return parsed.get("results", [])
@@ -186,11 +257,11 @@ def main():
     lock = threading.Lock()
 
     def process_batch(batch):
-        comments_in_batch = [c for c, _ in batch]
-        headline = batch[0][1]
         for attempt in range(len(backoff_delays) + 1):
             try:
-                return classify_batch(comments_in_batch, headline)
+                return classify_batch(batch)
+            except FatalAPIError:
+                raise
             except Exception as e:
                 if attempt < len(backoff_delays):
                     tqdm.write(f"  Attempt {attempt + 1} failed: {e}")
@@ -202,23 +273,35 @@ def main():
     with ThreadPoolExecutor(max_workers=SENTIMENT_CONCURRENCY) as executor:
         futures = {executor.submit(process_batch, batch): batch for batch in batches}
         try:
-            for future in tqdm(as_completed(futures), total=len(batches), desc="Classifying sentiment"):
+            for i, future in enumerate(tqdm(as_completed(futures), total=len(batches), desc="Classifying sentiment"), 1):
                 results = future.result()
                 with lock:
                     for r in results:
-                        cid = r.get("id")
-                        if cid is not None:
-                            sentiment_map[cid] = {
-                                "sentiment": r.get("sentiment", "neutral"),
-                                "framing": r.get("framing", "neither"),
-                                "confidence": r.get("confidence", "low"),
-                            }
-                            completed.add(cid)
-                    save_checkpoint(completed, sentiment_map)
+                        try:
+                            cid = int(r.get("id"))
+                        except (TypeError, ValueError):
+                            continue
+                        sentiment_map[cid] = {
+                            "sentiment": r.get("sentiment", "neutral"),
+                            "framing": r.get("framing", "neither"),
+                            "confidence": r.get("confidence", "low"),
+                        }
+                        completed.add(cid)
+                    # Checkpoint JSON is ~10 MB at full scale; don't rewrite it
+                    # after every one of ~7k batches
+                    if i % 10 == 0 or i == len(batches):
+                        save_checkpoint(completed, sentiment_map)
         except KeyboardInterrupt:
             print("\n\nInterrupted! Progress has been saved.")
             save_checkpoint(completed, sentiment_map)
             sys.exit(0)
+        except FatalAPIError as e:
+            executor.shutdown(wait=False, cancel_futures=True)
+            with lock:
+                save_checkpoint(completed, sentiment_map)
+            print(f"\n\nFATAL: {e}")
+            print("Progress saved; fix the key/credits and re-run to resume.")
+            sys.exit(1)
 
     # Print readable sample for review
     print_sample_results(articles, sentiment_map, limit=min(len(work), 50))

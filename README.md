@@ -6,8 +6,10 @@ Tracking public sentiment toward AI through New York Times article comments (Nov
 
 1. Pull all NYT articles with AI-related headlines via the Archive API (~1,400 articles)
 2. Scrape reader comments for each article via the NYT community API (~120k comments)
-3. Classify each comment's sentiment (positive/negative/neutral/irrelevant) and framing (tool/entity/neither) using Gemini 3 Flash via OpenRouter
+3. Classify each comment's sentiment (positive/negative/neutral/irrelevant) and framing (tool/entity/neither) using Gemma 4 31B (reasoning enabled, Together via OpenRouter) — prompt/model v2 as of July 2026; the earlier Gemini 3 Flash series is archived in `data/sentiment_gemini3flash_v1.json` (per-comment agreement v1↔v2: 81% sentiment, monthly trend correlation r=0.94)
 4. Aggregate by month to track sentiment trends over time
+
+Judge validation: `validate_judge.py` re-classifies a frozen 1,000-comment sample with a second model and reports Cohen's kappa + confusion matrices (outputs in `data/validation/`).
 
 ## Pipeline
 

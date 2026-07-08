@@ -7,6 +7,7 @@ mentioning AI, and writes article metadata to data/articles.json.
 
 import json
 import time
+from datetime import date
 
 import pandas as pd
 import requests
@@ -46,7 +47,11 @@ def fetch_month(year: int, month: int) -> dict:
 
     r.raise_for_status()
     data = r.json()
-    cache_path.write_text(json.dumps(data))
+    # Only cache complete months — the current month's archive is still growing,
+    # and a cached partial month would silently truncate future runs.
+    today = date.today()
+    if (year, month) != (today.year, today.month):
+        cache_path.write_text(json.dumps(data))
     time.sleep(ARCHIVE_SLEEP_S)
     return data
 
@@ -70,6 +75,10 @@ def main():
             if not headline or not pub_date:
                 continue
             if not mentions_ai(headline):
+                continue
+            # Archive months occasionally include docs whose pub_date spills
+            # past the month boundary; keep only the configured range.
+            if not (START_MONTH <= pub_date[:7] <= END_MONTH):
                 continue
 
             articles.append({

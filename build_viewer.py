@@ -2,8 +2,9 @@
 Build an HTML viewer for browsing comments by article and reviewing sentiment results.
 
 Outputs to docs/ for GitHub Pages:
-  docs/index.html  — two-tab app: comment browser + insights
-  docs/data.json   — article + comment + sentiment data (loaded async)
+  docs/index.html       — two-tab app: comment browser + insights
+  docs/data-<year>.json — article + comment + sentiment data, sharded by year
+                          (GitHub rejects files over 100 MB; one data.json outgrew that)
 
 Usage:
     python build_viewer.py
@@ -32,6 +33,65 @@ def _percentile(values, p):
     f = int(k)
     c = min(f + 1, len(s) - 1)
     return round(s[f] + (k - f) * (s[c] - s[f]), 1)
+
+def _bin_label(month: str, granularity: str) -> str:
+    """Map a YYYY-MM month to its time bin ('2023 Q2', '2023 H1', or itself)."""
+    if granularity == "monthly":
+        return month
+    y, m = month.split("-")
+    if granularity == "quarterly":
+        return f"{y} Q{(int(m) - 1) // 3 + 1}"
+    return f"{y} H{1 if int(m) <= 6 else 2}"
+
+
+def _aggregate_series(monthly_s, monthly_f, article_pcts, granularity,
+                      min_total, round_total):
+    """Aggregate per-month counts + per-article pcts into time-bin records.
+
+    Percentile bands are recomputed from the pooled per-article percentages —
+    they cannot be derived from the monthly summaries.
+    """
+    bins_s = defaultdict(lambda: defaultdict(float))
+    bins_f = defaultdict(lambda: defaultdict(float))
+    bins_ap = defaultdict(list)
+    for month, sd in monthly_s.items():
+        b = _bin_label(month, granularity)
+        for k, v in sd.items():
+            bins_s[b][k] += v
+        for k, v in monthly_f[month].items():
+            bins_f[b][k] += v
+    for month, ap in article_pcts.items():
+        bins_ap[_bin_label(month, granularity)].extend(ap)
+
+    series = []
+    for b in sorted(bins_s.keys()):
+        sd = bins_s[b]
+        total = sum(sd.values())
+        if total < min_total:
+            continue
+        fd = bins_f[b]
+        ft = sum(fd.values())
+        ap = bins_ap.get(b, [])
+        series.append({
+            "month": b,
+            "pct_neg": round(sd.get("negative", 0) / total * 100, 1),
+            "pct_pos": round(sd.get("positive", 0) / total * 100, 1),
+            "pct_neu": round(sd.get("neutral", 0) / total * 100, 1),
+            "total": round(total, 1) if round_total else int(total),
+            "pct_tool": round(fd.get("tool", 0) / ft * 100, 1) if ft else 0,
+            "pct_entity": round(fd.get("entity", 0) / ft * 100, 1) if ft else 0,
+            "neg_p25": _percentile([a["neg"] for a in ap], 25) if ap else None,
+            "neg_p75": _percentile([a["neg"] for a in ap], 75) if ap else None,
+            "pos_p25": _percentile([a["pos"] for a in ap], 25) if ap else None,
+            "pos_p75": _percentile([a["pos"] for a in ap], 75) if ap else None,
+            "tool_p25": _percentile([a["tool"] for a in ap if "tool" in a], 25) if any("tool" in a for a in ap) else None,
+            "tool_p75": _percentile([a["tool"] for a in ap if "tool" in a], 75) if any("tool" in a for a in ap) else None,
+            "entity_p25": _percentile([a["entity"] for a in ap if "entity" in a], 25) if any("entity" in a for a in ap) else None,
+            "entity_p75": _percentile([a["entity"] for a in ap if "entity" in a], 75) if any("entity" in a for a in ap) else None,
+            "n_articles": len(ap),
+        })
+    return series
+
 
 COMMENTS_PATH = "data/comments.json"
 SENTIMENT_PATH = "data/sentiment.json"
@@ -161,34 +221,12 @@ def build_insights_data(articles):
                 if f == "tool":
                     examples["tool"].append(entry)
 
-    months = sorted(monthly_s.keys())
-    monthly = []
-    for month in months:
-        sd = monthly_s[month]
-        total = sum(sd.values())
-        if total < 10:
-            continue
-        fd = monthly_f[month]
-        ft = sum(fd.values())
-        ap = article_pcts.get(month, [])
-        monthly.append({
-            "month": month,
-            "pct_neg": round(sd.get("negative", 0) / total * 100, 1),
-            "pct_pos": round(sd.get("positive", 0) / total * 100, 1),
-            "pct_neu": round(sd.get("neutral", 0) / total * 100, 1),
-            "total": total,
-            "pct_tool": round(fd.get("tool", 0) / ft * 100, 1) if ft else 0,
-            "pct_entity": round(fd.get("entity", 0) / ft * 100, 1) if ft else 0,
-            "neg_p25": _percentile([a["neg"] for a in ap], 25) if ap else None,
-            "neg_p75": _percentile([a["neg"] for a in ap], 75) if ap else None,
-            "pos_p25": _percentile([a["pos"] for a in ap], 25) if ap else None,
-            "pos_p75": _percentile([a["pos"] for a in ap], 75) if ap else None,
-            "tool_p25": _percentile([a["tool"] for a in ap if "tool" in a], 25) if any("tool" in a for a in ap) else None,
-            "tool_p75": _percentile([a["tool"] for a in ap if "tool" in a], 75) if any("tool" in a for a in ap) else None,
-            "entity_p25": _percentile([a["entity"] for a in ap if "entity" in a], 25) if any("entity" in a for a in ap) else None,
-            "entity_p75": _percentile([a["entity"] for a in ap if "entity" in a], 75) if any("entity" in a for a in ap) else None,
-            "n_articles": len(ap),
-        })
+    monthly = _aggregate_series(monthly_s, monthly_f, article_pcts,
+                                "monthly", 10, round_total=False)
+    quarterly = _aggregate_series(monthly_s, monthly_f, article_pcts,
+                                  "quarterly", 10, round_total=False)
+    halfyearly = _aggregate_series(monthly_s, monthly_f, article_pcts,
+                                   "halfyearly", 10, round_total=False)
 
     all_s = defaultdict(int)
     all_f = defaultdict(int)
@@ -276,6 +314,8 @@ def build_insights_data(articles):
 
     return {
         "monthly": monthly,
+        "quarterly": quarterly,
+        "halfyearly": halfyearly,
         "overall": {k: round(v / total_all * 100, 1) for k, v in all_s.items()},
         "framing_overall": {k: round(v / ft_all * 100, 1) for k, v in all_f.items()} if ft_all else {},
         "sbf": sbf_pct,
@@ -387,34 +427,12 @@ def build_insights_data_weighted(articles, alpha=WEIGHT_ALPHA):
                         pct = art_sbf_w[ft_type].get(sent, 0) / art_sbf_total[ft_type] * 100
                         sbf_article_pcts[ft_type][sent].append(pct)
 
-    months = sorted(monthly_s.keys())
-    monthly = []
-    for month in months:
-        sd = monthly_s[month]
-        total = sum(sd.values())
-        if total < 1:
-            continue
-        fd = monthly_f[month]
-        ft = sum(fd.values())
-        ap = article_pcts.get(month, [])
-        monthly.append({
-            "month": month,
-            "pct_neg": round(sd.get("negative", 0) / total * 100, 1),
-            "pct_pos": round(sd.get("positive", 0) / total * 100, 1),
-            "pct_neu": round(sd.get("neutral", 0) / total * 100, 1),
-            "total": round(total, 1),
-            "pct_tool": round(fd.get("tool", 0) / ft * 100, 1) if ft else 0,
-            "pct_entity": round(fd.get("entity", 0) / ft * 100, 1) if ft else 0,
-            "neg_p25": _percentile([a["neg"] for a in ap], 25) if ap else None,
-            "neg_p75": _percentile([a["neg"] for a in ap], 75) if ap else None,
-            "pos_p25": _percentile([a["pos"] for a in ap], 25) if ap else None,
-            "pos_p75": _percentile([a["pos"] for a in ap], 75) if ap else None,
-            "tool_p25": _percentile([a["tool"] for a in ap if "tool" in a], 25) if any("tool" in a for a in ap) else None,
-            "tool_p75": _percentile([a["tool"] for a in ap if "tool" in a], 75) if any("tool" in a for a in ap) else None,
-            "entity_p25": _percentile([a["entity"] for a in ap if "entity" in a], 25) if any("entity" in a for a in ap) else None,
-            "entity_p75": _percentile([a["entity"] for a in ap if "entity" in a], 75) if any("entity" in a for a in ap) else None,
-            "n_articles": len(ap),
-        })
+    monthly = _aggregate_series(monthly_s, monthly_f, article_pcts,
+                                "monthly", 1, round_total=True)
+    quarterly = _aggregate_series(monthly_s, monthly_f, article_pcts,
+                                  "quarterly", 1, round_total=True)
+    halfyearly = _aggregate_series(monthly_s, monthly_f, article_pcts,
+                                   "halfyearly", 1, round_total=True)
 
     all_s = defaultdict(float)
     all_f = defaultdict(float)
@@ -510,6 +528,8 @@ def build_insights_data_weighted(articles, alpha=WEIGHT_ALPHA):
 
     return {
         "monthly": monthly,
+        "quarterly": quarterly,
+        "halfyearly": halfyearly,
         "overall": {k: round(v / total_all * 100, 1) for k, v in all_s.items()} if total_all else {},
         "framing_overall": {k: round(v / ft_all * 100, 1) for k, v in all_f.items()} if ft_all else {},
         "sbf": sbf_pct,
@@ -683,10 +703,17 @@ INDEX_HTML = """\
     <h1>How NYT Readers Feel About AI</h1>
     <p class="insights-subtitle" id="insightsSubtitle"></p>
 
-    <div class="view-toggle">
+    <div class="view-toggle" id="viewToggle">
       <button class="toggle-btn active" onclick="switchView('raw', this)">Raw count</button>
       <button class="toggle-btn" onclick="switchView('weighted', this)">Community-endorsed</button>
       <span class="toggle-hint" id="toggleHint">Each comment counts equally</span>
+    </div>
+
+    <div class="view-toggle" id="binToggle" style="margin-top:-16px">
+      <button class="toggle-btn" onclick="switchBin('monthly', this)">Monthly</button>
+      <button class="toggle-btn active" onclick="switchBin('quarterly', this)">Quarterly</button>
+      <button class="toggle-btn" onclick="switchBin('halfyearly', this)">Half-yearly</button>
+      <span class="toggle-hint">Time binning for the trend charts</span>
     </div>
 
     <div class="key-stats" id="keyStats"></div>
@@ -870,10 +897,12 @@ function showTab(name) {
 // ── BROWSER TAB ──────────────────────────────────────────────────────────────
 let articles = [], currentFilter = 'all', selectedIdx = -1;
 
-fetch('data.json')
-  .then(r => r.json())
-  .then(data => {
-    articles = data;
+const DATA_FILES = __DATA_FILES__;
+Promise.all(DATA_FILES.map(f =>
+  fetch(f).then(r => { if (!r.ok) throw new Error(f + ': HTTP ' + r.status); return r.json(); })
+))
+  .then(parts => {
+    articles = parts.flat();
     document.getElementById('loading').style.display = 'none';
     document.getElementById('app').style.display = 'flex';
     const total = articles.reduce((s, a) => s + a.comment_count, 0);
@@ -987,7 +1016,23 @@ const insightsDataWeighted = __INSIGHTS_DATA_WEIGHTED__;
 let insightCharts = [];
 let currentView = 'raw';
 let showAnnotations = false;
+let timeBin = 'quarterly';
 let currentGeoView = 'sentiment';
+
+// Mirror of the Python _bin_label: map 'YYYY-MM' to its display bin
+function binOf(month) {
+  if (timeBin === 'monthly') return month;
+  const [y, m] = month.split('-');
+  if (timeBin === 'quarterly') return `${y} Q${Math.floor((+m - 1) / 3) + 1}`;
+  return `${y} H${+m <= 6 ? 1 : 2}`;
+}
+
+const MONTH_NAMES = ['January','February','March','April','May','June',
+                     'July','August','September','October','November','December'];
+function monthName(month) {
+  const [y, m] = month.split('-');
+  return `${MONTH_NAMES[+m - 1]} ${y}`;
+}
 let geoChart = null;
 let usTopoReady = false;
 let usTopoStates = null;
@@ -1301,7 +1346,7 @@ const AI_EVENTS = [
 function buildAnnotations(months) {
   const annots = {};
   AI_EVENTS.forEach((ev, i) => {
-    const idx = months.indexOf(ev.month);
+    const idx = months.indexOf(binOf(ev.month));
     if (idx === -1) return;
     annots['event' + i] = {
       type: 'line',
@@ -1347,12 +1392,13 @@ function initInsights(d) {
   insightCharts.forEach(c => c.destroy());
   insightCharts = [];
 
-  // Update subtitle
+  // Update subtitle (date range derived from the data)
   const sub = document.getElementById('insightsSubtitle');
+  const dateRange = monthName(d.monthly[0].month) + ' &ndash; ' + monthName(d.monthly[d.monthly.length - 1].month);
   if (currentView === 'weighted') {
-    sub.innerHTML = 'Analysis of <strong>' + d.total.toLocaleString() + '</strong> top-level comments with likes, weighted by community endorsement &middot; November 2022 &ndash; March 2026';
+    sub.innerHTML = 'Analysis of <strong>' + d.total.toLocaleString() + '</strong> top-level comments with likes, weighted by community endorsement &middot; ' + dateRange;
   } else {
-    sub.innerHTML = 'Analysis of <strong>' + d.total.toLocaleString() + '</strong> classified comments across <strong>' + articleCount.toLocaleString() + '</strong> articles &middot; November 2022 &ndash; March 2026';
+    sub.innerHTML = 'Analysis of <strong>' + d.total.toLocaleString() + '</strong> classified comments across <strong>' + articleCount.toLocaleString() + '</strong> articles &middot; ' + dateRange;
   }
 
   // Update hint
@@ -1368,7 +1414,9 @@ function initInsights(d) {
     <div class="key-stat"><div class="ks-value" style="color:#3498db">${f.tool || 0}%</div><div class="ks-label">frame AI as a tool</div></div>
     <div class="key-stat"><div class="ks-value" style="color:#9b59b6">${f.entity || 0}%</div><div class="ks-label">frame AI as an autonomous entity</div></div>`;
 
-  const months = d.monthly.map(m => m.month);
+  // Trend charts use the selected time binning; other charts are time-free
+  const series = d[timeBin] || d.monthly;
+  const months = series.map(m => m.month);
   const chartDefaults = {
     responsive: true,
     plugins: { legend: { position: 'top' }, tooltip: { mode: 'index', intersect: false } },
@@ -1383,19 +1431,19 @@ function initInsights(d) {
       labels: months,
       datasets: [
         // Negative band (p75 upper bound)
-        { label: '_neg_hi', data: d.monthly.map(m => m.neg_p75), borderColor: 'transparent', backgroundColor: 'rgba(231,76,60,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
+        { label: '_neg_hi', data: series.map(m => m.neg_p75), borderColor: 'transparent', backgroundColor: 'rgba(231,76,60,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
         // Negative band (p25 lower bound)
-        { label: '_neg_lo', data: d.monthly.map(m => m.neg_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
+        { label: '_neg_lo', data: series.map(m => m.neg_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
         // Main negative line
-        { label: 'Negative', data: d.monthly.map(m => m.pct_neg), borderColor: '#e74c3c', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
+        { label: 'Negative', data: series.map(m => m.pct_neg), borderColor: '#e74c3c', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
         // Neutral
-        { label: 'Neutral', data: d.monthly.map(m => m.pct_neu), borderColor: '#95a5a6', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
+        { label: 'Neutral', data: series.map(m => m.pct_neu), borderColor: '#95a5a6', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
         // Positive band (p75 upper bound)
-        { label: '_pos_hi', data: d.monthly.map(m => m.pos_p75), borderColor: 'transparent', backgroundColor: 'rgba(46,204,113,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
+        { label: '_pos_hi', data: series.map(m => m.pos_p75), borderColor: 'transparent', backgroundColor: 'rgba(46,204,113,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
         // Positive band (p25 lower bound)
-        { label: '_pos_lo', data: d.monthly.map(m => m.pos_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
+        { label: '_pos_lo', data: series.map(m => m.pos_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
         // Main positive line
-        { label: 'Positive', data: d.monthly.map(m => m.pct_pos), borderColor: '#2ecc71', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
+        { label: 'Positive', data: series.map(m => m.pct_pos), borderColor: '#2ecc71', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
       ]
     },
     options: { ...chartDefaults,
@@ -1418,15 +1466,15 @@ function initInsights(d) {
       labels: months,
       datasets: [
         // Tool band
-        { label: '_tool_hi', data: d.monthly.map(m => m.tool_p75), borderColor: 'transparent', backgroundColor: 'rgba(52,152,219,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
-        { label: '_tool_lo', data: d.monthly.map(m => m.tool_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
+        { label: '_tool_hi', data: series.map(m => m.tool_p75), borderColor: 'transparent', backgroundColor: 'rgba(52,152,219,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
+        { label: '_tool_lo', data: series.map(m => m.tool_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
         // Main tool line
-        { label: 'Tool',   data: d.monthly.map(m => m.pct_tool),   borderColor: '#3498db', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
+        { label: 'Tool',   data: series.map(m => m.pct_tool),   borderColor: '#3498db', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
         // Entity band
-        { label: '_ent_hi', data: d.monthly.map(m => m.entity_p75), borderColor: 'transparent', backgroundColor: 'rgba(155,89,182,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
-        { label: '_ent_lo', data: d.monthly.map(m => m.entity_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
+        { label: '_ent_hi', data: series.map(m => m.entity_p75), borderColor: 'transparent', backgroundColor: 'rgba(155,89,182,0.13)', fill: '+1', pointRadius: 0, tension: 0.35 },
+        { label: '_ent_lo', data: series.map(m => m.entity_p25), borderColor: 'transparent', fill: false, pointRadius: 0, tension: 0.35 },
         // Main entity line
-        { label: 'Entity', data: d.monthly.map(m => m.pct_entity), borderColor: '#9b59b6', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
+        { label: 'Entity', data: series.map(m => m.pct_entity), borderColor: '#9b59b6', backgroundColor: 'transparent', fill: false, tension: 0.35, pointRadius: 2, borderWidth: 2 },
       ]
     },
     options: { ...chartDefaults,
@@ -1527,10 +1575,17 @@ function initInsights(d) {
 
 function switchView(mode, btn) {
   currentView = mode;
-  document.querySelectorAll('.toggle-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('#viewToggle .toggle-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   const d = mode === 'weighted' ? insightsDataWeighted : insightsData;
   initInsights(d);
+}
+
+function switchBin(bin, btn) {
+  timeBin = bin;
+  document.querySelectorAll('#binToggle .toggle-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  initInsights(currentView === 'weighted' ? insightsDataWeighted : insightsData);
 }
 
 function renderQuotes(containerId, quotes, type) {
@@ -1556,10 +1611,22 @@ def main():
     insights = build_insights_data(articles)
     insights_weighted = build_insights_data_weighted(articles)
 
-    # Write data.json
-    data_path = DOCS_DIR / "data.json"
-    with open(data_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    # Write per-year data shards (GitHub caps files at 100 MB)
+    years = sorted({a["month"][:4] for a in data})
+    data_files = []
+    data_bytes = 0
+    for year in years:
+        shard = [a for a in data if a["month"][:4] == year]
+        shard_path = DOCS_DIR / f"data-{year}.json"
+        with open(shard_path, "w", encoding="utf-8") as f:
+            json.dump(shard, f, ensure_ascii=False, separators=(",", ":"))
+        data_files.append(shard_path.name)
+        data_bytes += shard_path.stat().st_size
+
+    # Remove the pre-shard monolithic file if it's still around
+    legacy_path = DOCS_DIR / "data.json"
+    if legacy_path.exists():
+        legacy_path.unlink()
 
     # Inject both datasets into HTML
     insights_json = json.dumps(insights, ensure_ascii=True).replace("</", "<\\/")
@@ -1568,14 +1635,18 @@ def main():
     html = INDEX_HTML
     html = html.replace("__INSIGHTS_DATA_WEIGHTED__", insights_w_json)
     html = html.replace("__INSIGHTS_DATA__", insights_json)
+    html = html.replace("__DATA_FILES__", json.dumps(data_files))
     html = html.replace("__ARTICLE_COUNT_NUM__", str(len(articles)))
 
     html_path = DOCS_DIR / "index.html"
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(html)
 
-    data_mb = data_path.stat().st_size / (1024 * 1024)
-    print(f"Built docs/index.html + docs/data.json ({data_mb:.1f} MB)")
+    data_mb = data_bytes / (1024 * 1024)
+    print(f"Built docs/index.html + {len(data_files)} data shards ({data_mb:.1f} MB total)")
+    for name in data_files:
+        size_mb = (DOCS_DIR / name).stat().st_size / (1024 * 1024)
+        print(f"  {name}: {size_mb:.1f} MB")
     print(f"  {len(articles)} articles, {num_classified} classified comments")
 
 

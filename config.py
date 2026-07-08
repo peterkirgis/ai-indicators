@@ -25,7 +25,7 @@ OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 
 # ── NYT Archive API ───────────────────────────────────────────────────
 START_MONTH = "2022-11"
-END_MONTH = "2026-03"
+END_MONTH = "2026-06"
 ARCHIVE_SLEEP_S = 6.0  # seconds between Archive API requests
 
 # ── Comment scraping ──────────────────────────────────────────────────
@@ -33,9 +33,11 @@ COMMENT_DELAY_S = 1.0  # seconds between articles
 COMMENT_SORT = "recommended"
 
 # ── Sentiment classification ──────────────────────────────────────────
-SENTIMENT_BATCH_SIZE = 50
-SENTIMENT_CONCURRENCY = 10   # parallel API requests
-SENTIMENT_MODEL = "google/gemini-3-flash-preview"
+SENTIMENT_BATCH_SIZE = 25
+SENTIMENT_CONCURRENCY = 20   # parallel API requests
+SENTIMENT_MODEL = "google/gemma-4-31b-it"  # v1 series used google/gemini-3-flash-preview
+SENTIMENT_PROVIDER = "Together"  # pin OpenRouter routing; empty string = auto
+SENTIMENT_REASONING = "medium"   # off | low | medium | high
 COMMENT_BODY_MAX_CHARS = 500  # truncate for sentiment prompt
 
 # ── AI headline detection (from notebook) ─────────────────────────────
@@ -46,7 +48,12 @@ STRICT_TERMS = [
 ]
 STRICT_PATTERN = re.compile("|".join(f"(?:{t})" for t in STRICT_TERMS), re.IGNORECASE)
 
+# Phrases that match the AI pattern but aren't about AI (the artist Ai Weiwei,
+# the U.S.A.I.D. agency). Stripped before matching.
+FALSE_POSITIVE_PATTERN = re.compile(r"Ai\s+Weiwei|U\.?S\.?A\.?I\.?D", re.IGNORECASE)
+
 
 def mentions_ai(headline: str) -> bool:
     """Return True if headline mentions AI-like terms."""
-    return bool(STRICT_PATTERN.search(headline or ""))
+    cleaned = FALSE_POSITIVE_PATTERN.sub("", headline or "")
+    return bool(STRICT_PATTERN.search(cleaned))
