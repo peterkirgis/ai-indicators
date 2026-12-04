@@ -1,12 +1,12 @@
 # ai-indicators
 
-Tracking public sentiment toward AI through New York Times article comments (Nov 2022 – present).
+Tracking public sentiment toward AI through New York Times article comments (Nov 2022 – Oct 2026).
 
 ## Method
 
-1. Pull all NYT articles with AI-related headlines via the Archive API (~1,400 articles)
-2. Scrape reader comments for each article via the NYT community API (~120k comments)
-3. Classify each comment's sentiment (positive/negative/neutral/irrelevant) and framing (tool/entity/neither) using Gemma 4 31B (reasoning enabled, Together via OpenRouter) — prompt/model v2 as of July 2026; the earlier Gemini 3 Flash series is archived in `data/sentiment_gemini3flash_v1.json` (per-comment agreement v1↔v2: 81% sentiment, monthly trend correlation r=0.94)
+1. Pull all NYT articles with AI-related headlines via the Archive API (~2,400 articles)
+2. Scrape reader comments for each article via the NYT community API (~244k comments). All top-level comments are collected; replies only as the API returns them inline (about two-thirds of replies)
+3. Classify each comment's sentiment (positive/negative/neutral/irrelevant) and framing (tool/entity/neither) using Gemma 4 31B (reasoning enabled, via OpenRouter) — prompt/model v2 as of July 2026; the earlier Gemini 3 Flash series is archived in `data/sentiment_gemini3flash_v1.json` (per-comment agreement v1↔v2: 81% sentiment, monthly trend correlation r=0.94). Through June 2026 the model was served by Together; Together dropped it in September 2026, so July 2026 onward was labeled by other bf16/fp8 providers of the same model. On a 374-comment re-labeling check, sentiment agreement with the Together labels was 87%, with % negative unchanged, % positive ~1 pt lower and % neutral ~2–3 pts higher
 4. Aggregate by month to track sentiment trends over time
 
 Judge validation: `validate_judge.py` re-classifies a frozen 1,000-comment sample with a second model and reports Cohen's kappa + confusion matrices (outputs in `data/validation/`).

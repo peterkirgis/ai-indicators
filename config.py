@@ -25,7 +25,7 @@ OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 
 # ── NYT Archive API ───────────────────────────────────────────────────
 START_MONTH = "2022-11"
-END_MONTH = "2026-06"
+END_MONTH = "2026-10"
 ARCHIVE_SLEEP_S = 6.0  # seconds between Archive API requests
 
 # ── Comment scraping ──────────────────────────────────────────────────
@@ -36,7 +36,7 @@ COMMENT_SORT = "recommended"
 SENTIMENT_BATCH_SIZE = 25
 SENTIMENT_CONCURRENCY = 20   # parallel API requests
 SENTIMENT_MODEL = "google/gemma-4-31b-it"  # v1 series used google/gemini-3-flash-preview
-SENTIMENT_PROVIDER = "Together"  # pin OpenRouter routing; empty string = auto
+SENTIMENT_PROVIDER = "Crusoe"  # pin OpenRouter routing; empty string = auto. Through Jun 2026: Together (dropped gemma-4-31b-it Sep 2026). Jul–Oct 2026 were labeled via scratch/run_step3.py with a bf16+fp8 provider pool (Novita also dropped it by Nov 2026); Crusoe serves bf16
 SENTIMENT_REASONING = "medium"   # off | low | medium | high
 COMMENT_BODY_MAX_CHARS = 500  # truncate for sentiment prompt
 

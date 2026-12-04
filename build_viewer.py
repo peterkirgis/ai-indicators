@@ -11,6 +11,7 @@ Usage:
     cd docs && python -m http.server 8000
 """
 
+import calendar
 import json
 import math
 import os
@@ -803,20 +804,22 @@ INDEX_HTML = """\
     <div class="story-section">
       <h2>Data collection</h2>
       <p class="story-desc">
-        <strong>Articles:</strong> Extracted from the NYT Archive API (Nov 2022 &ndash; Mar 2026).
+        <strong>Articles:</strong> Extracted from the NYT Archive API (__METHODS_RANGE__).
         Headlines filtered for mentions of &ldquo;AI,&rdquo; &ldquo;A.I.,&rdquo; or &ldquo;artificial intelligence&rdquo;
-        using regex pattern matching. <strong>1,434 articles</strong> matched.<br><br>
-        <strong>Comments:</strong> All reader comments scraped via the NYT Community API, including replies.
-        Comments sorted by &ldquo;recommended&rdquo; (default NYT ordering).
-        <strong>138,450 comments</strong> collected.
+        using regex pattern matching. <strong>__METHODS_ARTICLES__ articles</strong> matched.<br><br>
+        <strong>Comments:</strong> Reader comments scraped via the NYT Community API, sorted by
+        &ldquo;recommended&rdquo; (default NYT ordering). All top-level comments are collected; replies are
+        collected as the API returns them inline, which is only the first few under each comment
+        (about two-thirds of all replies in an October 2026 check).
+        <strong>__METHODS_COMMENTS__ comments</strong> collected.
       </p>
     </div>
 
     <div class="story-section">
       <h2>Sentiment &amp; framing classification</h2>
       <p class="story-desc">
-        Each comment was classified by <strong>Google Gemini 3 Flash</strong> (via OpenRouter, temperature&nbsp;0.0)
-        on two dimensions:<br><br>
+        Each comment was classified by <strong>Google Gemma 4 31B</strong> (via OpenRouter, reasoning effort
+        medium, temperature&nbsp;0.0) on two dimensions:<br><br>
         <strong>Sentiment</strong> &mdash; the commenter&rsquo;s attitude toward AI itself (not the article):<br>
         &bull; <em>Positive:</em> enthusiasm, optimism, support<br>
         &bull; <em>Negative:</em> fear, concern, criticism, opposition<br>
@@ -826,8 +829,15 @@ INDEX_HTML = """\
         &bull; <em>Tool:</em> AI as technology humans use and control<br>
         &bull; <em>Entity:</em> AI as an autonomous agent with its own will or agency<br>
         &bull; <em>Neither:</em> doesn&rsquo;t clearly fit either category<br><br>
-        Comments were truncated to 500 characters and processed in batches of 50.
-        Each classification includes a confidence level (high/medium/low).
+        Comments were truncated to 500 characters and processed in batches of 25.
+        Each classification includes a confidence level (high/medium/low).<br><br>
+        <strong>Serving provider:</strong> through June 2026 the model was served by Together. Together stopped
+        serving it in September 2026, so comments from July 2026 onward were labeled by the same model on
+        other providers (bf16 and fp8 weights). On a 374-comment sample re-labeled both ways, sentiment
+        agreed 87% of the time with the earlier labels; the share labeled negative was unchanged, positive
+        read about 1 point lower and neutral about 2&ndash;3 points higher.<br><br>
+        An earlier version of this series used Gemini 3 Flash; per-comment sentiment agreement with the
+        current labels is 81%, and the monthly trends correlate at r&nbsp;=&nbsp;0.94.
       </p>
     </div>
 
@@ -877,7 +887,9 @@ INDEX_HTML = """\
         &bull; LLM-based classification may introduce systematic biases vs. human annotators<br>
         &bull; Comment populations skew toward engaged, opinionated readers<br>
         &bull; Like counts reflect NYT readership preferences, not the general public<br>
-        &bull; Early months (Nov&ndash;Dec 2022) have fewer articles, increasing variance
+        &bull; Early months (Nov&ndash;Dec 2022) have fewer articles, increasing variance<br>
+        &bull; Labels from July 2026 onward come from a different serving provider (see above)<br>
+        &bull; About a third of replies are missing (see Data collection), and replies are less negative than top-level comments
       </p>
     </div>
   </div>
@@ -1333,14 +1345,16 @@ function switchGeoView(mode, btn) {
   }
 }
 
+// Labels sit in the empty band above the data ('end' = top of the line); `row`
+// stacks labels of nearby events downward so they don't overlap.
 const AI_EVENTS = [
-  { month: '2022-11', label: 'ChatGPT launches', pos: 'start' },
-  { month: '2023-05', label: 'Senate hearings / Hinton / AI pause letter', pos: 'end' },
-  { month: '2023-12', label: 'Altman fired+rehired / Gemini', pos: 'start' },
-  { month: '2024-05', label: 'GPT-4o / Google I/O', pos: 'end' },
-  { month: '2025-01', label: 'DeepSeek R1', pos: 'start' },
-  { month: '2025-07', label: 'GPT-5 / Chatbot spirals', pos: 'end' },
-  { month: '2025-11', label: 'AI agents / regulation peak', pos: 'start' },
+  { month: '2023-02', label: 'Bing “Sydney” chatbot', pos: 'end', row: 0 },
+  { month: '2023-03', label: 'GPT-4 / pause letter', pos: 'end', row: 1 },
+  { month: '2023-05', label: 'Hinton quits Google', pos: 'end', row: 2 },
+  { month: '2023-11', label: 'Altman fired + rehired', pos: 'end', row: 0 },
+  { month: '2025-01', label: 'DeepSeek R1', pos: 'end', row: 1 },
+  { month: '2025-06', label: 'Chatbot spirals', pos: 'end', row: 0 },
+  { month: '2026-07', label: 'Hugging Face attack', pos: 'end', row: 0 },
 ];
 
 function buildAnnotations(months) {
@@ -1359,6 +1373,7 @@ function buildAnnotations(months) {
         display: showAnnotations,
         content: ev.label,
         position: ev.pos,
+        yAdjust: (ev.row || 0) * 22,
         backgroundColor: 'rgba(255,255,255,0.92)',
         color: '#555',
         font: { size: 10, weight: '500' },
@@ -1637,6 +1652,11 @@ def main():
     html = html.replace("__INSIGHTS_DATA__", insights_json)
     html = html.replace("__DATA_FILES__", json.dumps(data_files))
     html = html.replace("__ARTICLE_COUNT_NUM__", str(len(articles)))
+    months = sorted(a["month"] for a in articles)
+    month_name = lambda m: f"{calendar.month_abbr[int(m[5:])]} {m[:4]}"
+    html = html.replace("__METHODS_RANGE__", f"{month_name(months[0])} &ndash; {month_name(months[-1])}")
+    html = html.replace("__METHODS_ARTICLES__", f"{len(articles):,}")
+    html = html.replace("__METHODS_COMMENTS__", f"{sum(len(a['comments']) for a in articles):,}")
 
     html_path = DOCS_DIR / "index.html"
     with open(html_path, "w", encoding="utf-8") as f:
