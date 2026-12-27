@@ -3,8 +3,9 @@ Build an HTML viewer for browsing comments by article and reviewing sentiment re
 
 Outputs to docs/ for GitHub Pages:
   docs/index.html       — two-tab app: comment browser + insights
-  docs/data-<year>.json — article + comment + sentiment data, sharded by year
-                          (GitHub rejects files over 100 MB; one data.json outgrew that)
+  docs/data-<period>.json — article + comment + sentiment data, one file per year
+                            through 2025 and one per quarter from 2026
+                            (GitHub rejects files over 100 MB)
 
 Usage:
     python build_viewer.py
@@ -97,6 +98,8 @@ def _aggregate_series(monthly_s, monthly_f, article_pcts, granularity,
 COMMENTS_PATH = "data/comments.json"
 SENTIMENT_PATH = "data/sentiment.json"
 DOCS_DIR = Path("docs")
+QUARTERLY_SHARDS_FROM = "2026"  # from this year on, a full year of data is too big for one file
+MAX_SHARD_BYTES = 100_000_000   # GitHub rejects files over 100 MB
 
 
 def load_data():
@@ -1620,6 +1623,39 @@ function renderQuotes(containerId, quotes, type) {
 </html>"""
 
 
+def _shard_name(month: str) -> str:
+    """Map a YYYY-MM month to its data file ('data-2025.json', 'data-2026-Q1.json')."""
+    year = month[:4]
+    if year < QUARTERLY_SHARDS_FROM:
+        return f"data-{year}.json"
+    return f"data-{_bin_label(month, 'quarterly').replace(' ', '-')}.json"
+
+
+def write_data_shards(data):
+    """Write the data files, delete ones no longer used, and return their names in date order."""
+    shards = defaultdict(list)
+    for a in data:
+        shards[_shard_name(a["month"])].append(a)
+
+    encoded = {}
+    for name in sorted(shards):
+        text = json.dumps(shards[name], ensure_ascii=False, separators=(",", ":"))
+        encoded[name] = text.encode("utf-8")
+        if len(encoded[name]) > MAX_SHARD_BYTES:
+            raise ValueError(f"{name} is {len(encoded[name]) / 1e6:.1f} MB; GitHub rejects files "
+                             f"over 100 MB, so it needs a finer split (see _shard_name)")
+
+    for name, content in encoded.items():
+        (DOCS_DIR / name).write_bytes(content)
+
+    # Remove files from earlier layouts (data.json, data-2026.json)
+    for path in DOCS_DIR.glob("data*.json"):
+        if path.name not in encoded:
+            path.unlink()
+
+    return list(encoded)
+
+
 def main():
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -1628,22 +1664,8 @@ def main():
     insights = build_insights_data(articles)
     insights_weighted = build_insights_data_weighted(articles)
 
-    # Write per-year data shards (GitHub caps files at 100 MB)
-    years = sorted({a["month"][:4] for a in data})
-    data_files = []
-    data_bytes = 0
-    for year in years:
-        shard = [a for a in data if a["month"][:4] == year]
-        shard_path = DOCS_DIR / f"data-{year}.json"
-        with open(shard_path, "w", encoding="utf-8") as f:
-            json.dump(shard, f, ensure_ascii=False, separators=(",", ":"))
-        data_files.append(shard_path.name)
-        data_bytes += shard_path.stat().st_size
-
-    # Remove the pre-shard monolithic file if it's still around
-    legacy_path = DOCS_DIR / "data.json"
-    if legacy_path.exists():
-        legacy_path.unlink()
+    data_files = write_data_shards(data)
+    data_bytes = sum((DOCS_DIR / name).stat().st_size for name in data_files)
 
     # Inject both datasets into HTML
     insights_json = json.dumps(insights, ensure_ascii=True).replace("</", "<\\/")

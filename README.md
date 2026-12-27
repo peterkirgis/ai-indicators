@@ -38,6 +38,8 @@ Browse articles and comments with sentiment labels at the GitHub Pages site, or 
 cd docs && python -m http.server 8000
 ```
 
+The site loads its data from `docs/data-*.json`: one file per year through 2025, and one per quarter from 2026, because GitHub rejects files over 100 MB.
+
 ## Setup
 
 Requires a `.env` file with:
