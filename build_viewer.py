@@ -835,7 +835,9 @@ INDEX_HTML = """\
         serving it in September 2026, so comments from July 2026 onward were labeled by the same model on
         other providers (bf16 and fp8 weights). On a 374-comment sample re-labeled both ways, sentiment
         agreed 87% of the time with the earlier labels; the share labeled negative was unchanged, positive
-        read about 1 point lower and neutral about 2&ndash;3 points higher.<br><br>
+        read about 1 point lower and neutral about 2&ndash;3 points higher. November 2026 went through the same
+        bf16 and fp8 filter, which by then left mainly fp8 providers; no consistency check against earlier
+        labels was run for that month.<br><br>
         An earlier version of this series used Gemini 3 Flash; per-comment sentiment agreement with the
         current labels is 81%, and the monthly trends correlate at r&nbsp;=&nbsp;0.94.
       </p>
