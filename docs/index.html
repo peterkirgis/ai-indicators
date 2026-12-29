@@ -361,7 +361,7 @@ function showTab(name) {
 // ── BROWSER TAB ──────────────────────────────────────────────────────────────
 let articles = [], currentFilter = 'all', selectedIdx = -1;
 
-const DATA_FILES = ["data-2022.json", "data-2023.json", "data-2024.json", "data-2025.json", "data-2026.json"];
+const DATA_FILES = ["data-2022.json", "data-2023.json", "data-2024.json", "data-2025.json", "data-2026-Q1.json", "data-2026-Q2.json", "data-2026-Q3.json", "data-2026-Q4.json"];
 Promise.all(DATA_FILES.map(f =>
   fetch(f).then(r => { if (!r.ok) throw new Error(f + ': HTTP ' + r.status); return r.json(); })
 ))
